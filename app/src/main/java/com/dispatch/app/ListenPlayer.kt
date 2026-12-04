@@ -214,7 +214,8 @@ class ListenPlayer(private val ctx: Context) {
                 val req = Request.Builder().url(c.url).header("User-Agent", "DispatchApp").build()
                 shareHttp.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) throw Exception("HTTP " + resp.code)
-                    resp.body.byteStream().use { input -> f.outputStream().use { input.copyTo(it) } }
+                    val body = resp.body ?: throw Exception("empty body")
+                    body.byteStream().use { input -> f.outputStream().use { input.copyTo(it) } }
                 }
                 if (f.length() > 0) out = f
             } catch (e: Exception) { out = null }
