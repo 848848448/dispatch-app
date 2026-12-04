@@ -2,10 +2,10 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.dispatch.app"
     compileSdk = 34
-    defaultConfig { applicationId = "com.dispatch.app"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "0.1.0" }
+    defaultConfig { applicationId = "com.dispatch.app"; minSdk = 26; targetSdk = 34; versionCode = 2; versionName = "0.2.0" }
     signingConfigs { create("release") { storeFile = file("keystore.p12"); storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""; keyAlias = "dispatch"; keyPassword = System.getenv("KEY_PASSWORD") ?: System.getenv("KEYSTORE_PASSWORD") ?: "" } }
     buildTypes { release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("release") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
-dependencies { implementation("org.jetbrains.kotlin:kotlin-stdlib:2.0.20"); implementation("androidx.core:core-ktx:1.13.1") }
+dependencies { implementation("org.jetbrains.kotlin:kotlin-stdlib:2.0.20"); implementation("androidx.core:core-ktx:1.13.1"); implementation("com.squareup.okhttp3:okhttp:4.12.0"); implementation("org.webrtc:google-webrtc:1.0.32006") }
