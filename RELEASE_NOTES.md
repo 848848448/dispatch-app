@@ -1,5 +1,10 @@
 # Release Notes
 
+## 0.3.1
+- A real App updates screen: your version, a check-anytime button, and exactly what's new before you install.
+- Download progress, the update size up front, and a clear note if Android asks for install permission.
+- Check for updates from the sign-in screen or the update button in the app bar.
+
 ## 0.3.0
 - Full redesign: a proper dispatch look — dark theme, clear cards, big comfortable buttons, and bottom navigation (Calls / Talk / Listen / Units).
 - New Listen screen: hear the county scanner (Fire, Police, EMS, Hatzolah) — tap Listen and each new call plays as it comes in, plus a recent-calls list to hear calls again, and a REAL LIVE button for the true live stream.
