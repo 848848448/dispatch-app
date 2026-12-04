@@ -188,9 +188,11 @@ class MainActivity : Activity() {
             }
         })
         paintRole()
-        val ver = Ui.text(this, "Dispatch v" + (packageManager.getPackageInfo(packageName, 0).versionName ?: ""), 12f, Ui.FAINT)
+        val ver = Ui.text(this, "Version " + (packageManager.getPackageInfo(packageName, 0).versionName ?: "") + " · Check for updates", 13f, Ui.MUTED)
         ver.gravity = Gravity.CENTER
-        ver.setPadding(0, Ui.dp(this, 18), 0, 0)
+        ver.minHeight = Ui.dp(this, 48)
+        ver.setPadding(0, Ui.dp(this, 14), 0, 0)
+        ver.setOnClickListener { UpdateActivity.open(this) }
         col.addView(ver)
     }
 
@@ -227,6 +229,13 @@ class MainActivity : Activity() {
         titles.addView(Ui.text(this, "Dispatch", 18f, Ui.TEXT, true))
         titles.addView(Ui.text(this, (if (isDisp) "Dispatcher · " else "Unit · ") + (Api.prefs(this).getString("label", "") ?: ""), 12f, Ui.MUTED))
         bar.addView(titles, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(this, 10), 0, 0, 0, 1f))
+        val updBtn = FrameLayout(this)
+        updBtn.background = Ui.rounded(this, Ui.SURFACE2, 12, Ui.STROKE)
+        val updIcon = Ui.icon(this, R.drawable.ic_update, Ui.MUTED, 24)
+        updIcon.layoutParams = FrameLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24), Gravity.CENTER)
+        updBtn.addView(updIcon)
+        updBtn.setOnClickListener { UpdateActivity.open(this) }
+        bar.addView(updBtn, Ui.lp(Ui.dp(this, 48), Ui.dp(this, 48), 0, 0, Ui.dp(this, 8), 0))
         val out = Ui.smallButton(this, "Sign out", Ui.SURFACE2) { signOut() }
         out.setTextColor(Ui.MUTED)
         bar.addView(out)
