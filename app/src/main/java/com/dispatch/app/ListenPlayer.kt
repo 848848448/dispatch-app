@@ -5,7 +5,10 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -21,7 +24,9 @@ import kotlin.math.abs
  *
  * Source: OpenMHz (https://api.openmhz.com). Nothing is recorded or stored on
  * the device: calls stream from OpenMHz's archive, and the only state kept is
- * in memory for this session.
+ * in memory for this session. The one exception is sharing: the recording is
+ * fetched into a transient cache file just long enough to hand to the share
+ * target, and that folder is wiped before every new share download.
  *
  * Near-live model (same as the console): press Listen → the newest call plays
  * once as a catch-up, then a 6-second poll queues every NEW call and they
@@ -184,6 +189,38 @@ class ListenPlayer(private val ctx: Context) {
         }
         stopAll()                                          // replay stops live — one thing at a time
         play(c, "replay")
+    }
+
+    // ---------------- share: the recording itself, never a link ----------------
+    private val shareHttp = OkHttpClient()
+
+    /**
+     * Downloads the call's audio into a transient cache file
+     * (cacheDir/share/<channel>-<talkgroup>-<hhmm>.m4a) so it can be shared
+     * as a voice note. The share folder is wiped before each download —
+     * files live only long enough to hand to the share target. The callback
+     * runs on the main thread with the file, or null on ANY failure (the UI
+     * then sends nothing — there is no link fallback).
+     */
+    fun downloadForShare(c: ScanCall, cb: (File?) -> Unit) {
+        thread {
+            var out: File? = null
+            try {
+                val dir = File(ctx.cacheDir, "share")
+                if (dir.exists()) dir.listFiles()?.forEach { try { it.delete() } catch (e: Exception) {} }
+                dir.mkdirs()
+                val name = c.ch + "-" + c.tgNum + "-" + shareTimeFmt.format(Date(c.timeMs)) + ".m4a"
+                val f = File(dir, name)
+                val req = Request.Builder().url(c.url).header("User-Agent", "DispatchApp").build()
+                shareHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("HTTP " + resp.code)
+                    resp.body.byteStream().use { input -> f.outputStream().use { input.copyTo(it) } }
+                }
+                if (f.length() > 0) out = f
+            } catch (e: Exception) { out = null }
+            val result = out
+            main.post { cb(result) }
+        }
     }
 
     fun tgName(c: ScanCall): String = tgNames[c.sys]?.get(c.tgNum) ?: ("TG " + c.tgNum)
@@ -417,6 +454,8 @@ class ListenPlayer(private val ctx: Context) {
 
         private val timeFmt = SimpleDateFormat("h:mm a", Locale.US)
         fun fmtTime(ms: Long): String = timeFmt.format(Date(ms))
+
+        private val shareTimeFmt = SimpleDateFormat("HHmm", Locale.US)
 
         fun parseTime(s: String): Long {
             if (s.isEmpty()) return 0
