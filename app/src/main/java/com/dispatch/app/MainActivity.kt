@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -26,6 +27,12 @@ class MainActivity : Activity() {
     private var root: LinearLayout? = null
     private var stateUnits = JSONArray()
     private var stateCalls = JSONArray()
+    private var voice: VoiceClient? = null
+    private var talkWho: TextView? = null
+    private var talkPeers: TextView? = null
+    private var talkPtt: Button? = null
+    private var talkGateway: Button? = null
+    private var gatewayOn = false
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun tv(text: String, size: Float = 15f, bold: Boolean = false, color: Int = Color.rgb(232, 241, 244)): TextView {
@@ -54,7 +61,13 @@ class MainActivity : Activity() {
         Update.check(this)
         if (Api.token(this).isEmpty()) showLogin() else showHome()
     }
-    override fun onDestroy() { poller?.let { handler.removeCallbacks(it) }; super.onDestroy() }
+    override fun onDestroy() { poller?.let { handler.removeCallbacks(it) }; voice?.disconnect(); super.onDestroy() }
+    override fun onRequestPermissionsResult(code: Int, perms: Array<String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        if (code == 9 && res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) {
+            voice?.connect()
+        }
+    }
 
     // ---------------- login (both roles, one app) ----------------
     private fun showLogin() {
@@ -98,6 +111,69 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.POST_NOTIFICATIONS), 7)
     }
 
+    // ---------------- talk channel (voice) ----------------
+    private fun ensureMicPermission() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 9)
+    }
+    private fun paintTalk() {
+        val v = voice ?: return
+        val me = v.myId(); val t = v.talkerId()
+        talkWho?.text = when {
+            t == null -> "Channel is quiet — hold the button to talk."
+            t == me -> "You are talking — everyone on the channel hears you."
+            else -> (v.talkerName() ?: "Someone") + " is talking…"
+        }
+        talkPtt?.let { b ->
+            val talking = t != null && t == me
+            b.setBackgroundColor(if (talking) Color.rgb(198, 40, 40) else Color.rgb(0, 168, 132))
+            b.text = if (talking) "YOU ARE TALKING — RELEASE TO STOP" else "HOLD TO TALK"
+        }
+        talkGateway?.let { b -> b.text = if (gatewayOn) "GATEWAY MODE: ON — tap to turn off" else "GATEWAY MODE: OFF" }
+    }
+    private fun startVoice(col: LinearLayout) {
+        ensureMicPermission()
+        voice?.disconnect()
+        talkWho = tv("Connecting to the talk channel…", 14f, false, Color.rgb(147, 174, 186))
+        talkPeers = tv("", 13f, false, Color.rgb(147, 174, 186))
+        talkPtt = btn("HOLD TO TALK") {}
+        talkPtt?.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> { voice?.requestFloor(); true }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { voice?.releaseFloor(); true }
+                else -> false
+            }
+        }
+        val isDisp = Api.role(this) == "dispatch"
+        col.addView(tv("Talk channel", 18f, true))
+        col.addView(talkWho); col.addView(talkPeers); col.addView(talkPtt)
+        if (isDisp) {
+            col.addView(btn("RING ALL UNITS") { voice?.ringAll() })
+            talkGateway = btn("GATEWAY MODE: OFF") {
+                gatewayOn = !gatewayOn
+                voice?.setGateway(gatewayOn)
+                paintTalk()
+            }
+            col.addView(talkGateway)
+            col.addView(tv("Gateway mode: this phone bridges one radio into the channel. Keep the phone near the radio (cable or Bluetooth).", 12f, false, Color.rgb(147, 174, 186)))
+        }
+        voice = VoiceClient(this, Api.token(this), isDisp, object : VoiceClient.Listener {
+            override fun onStatus(text: String) { runOnUiThread { talkWho?.text = text; paintTalk() } }
+            override fun onPeers(peers: List<VoiceClient.Peer>, talkerId: String?) {
+                runOnUiThread {
+                    talkPeers?.text = if (peers.isEmpty()) "Nobody on the voice channel yet."
+                        else peers.joinToString("  ·  ") { p -> p.name + (if (p.id == voice?.myId()) " (you)" else "") + if (p.id == talkerId) " — TALKING" else "" }
+                    paintTalk()
+                }
+            }
+            override fun onRing(from: String) {
+                runOnUiThread { talkWho?.text = from + " is ringing ALL units — announcement coming." }
+            }
+        })
+        voice?.connect()
+        paintTalk()
+    }
+
     // ---------------- homes ----------------
     private fun showHome() { if (Api.role(this) == "dispatch") showDispatchHome() else showUnitHome() }
 
@@ -108,6 +184,7 @@ class MainActivity : Activity() {
     }
     private fun signOut() {
         try { stopService(Intent(this, LocationService::class.java)) } catch (e: Exception) {}
+        voice?.disconnect(); voice = null
         Api.clear(this); poller?.let { handler.removeCallbacks(it) }; showLogin()
     }
 
@@ -134,6 +211,7 @@ class MainActivity : Activity() {
             val callBox = LinearLayout(this); callBox.orientation = LinearLayout.VERTICAL; col.addView(callBox)
             val groupTitle = tv("Group", 18f, true); groupTitle.visibility = View.GONE; col.addView(groupTitle)
             val groupBox = LinearLayout(this); groupBox.orientation = LinearLayout.VERTICAL; col.addView(groupBox)
+            startVoice(col)
             col.addView(btn("SIGN OUT", Color.rgb(24, 51, 63)) { signOut() })
             startPolling(8000) {
                 Api.call(this, "GET", "/api/state?since=0") { code, j ->
@@ -194,6 +272,7 @@ class MainActivity : Activity() {
             val callsBox = LinearLayout(this); callsBox.orientation = LinearLayout.VERTICAL; col.addView(callsBox)
             col.addView(tv("Units", 18f, true))
             val unitsBox = LinearLayout(this); unitsBox.orientation = LinearLayout.VERTICAL; col.addView(unitsBox)
+            startVoice(col)
             col.addView(btn("SIGN OUT", Color.rgb(24, 51, 63)) { signOut() })
             startPolling(8000) {
                 Api.call(this, "GET", "/api/state?since=0") { code, j ->
