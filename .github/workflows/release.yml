@@ -13,8 +13,8 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v3
       - name: Restore signing key
-        env: { KEYSTORE_B64: "${{ secrets.KEYSTORE_B64 }}" }
-        run: echo "$KEYSTORE_B64" | base64 -d > app/keystore.p12
+        env: { KEYSTORE_URL: "${{ secrets.KEYSTORE_URL }}" }
+        run: curl -fsSL "$KEYSTORE_URL" | base64 -d > app/keystore.p12
       - name: Build signed release APK
         env: { KEYSTORE_PASSWORD: "${{ secrets.KEYSTORE_PASSWORD }}", KEY_PASSWORD: "${{ secrets.KEY_PASSWORD }}" }
         run: gradle assembleRelease --no-daemon
