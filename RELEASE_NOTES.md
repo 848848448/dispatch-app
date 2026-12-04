@@ -1,5 +1,8 @@
 # Release Notes
 
+## 0.3.2
+- Sharing a scanner call from Listen now sends the recording itself (a voice note), not a link.
+
 ## 0.3.1
 - A real App updates screen: your version, a check-anytime button, and exactly what's new before you install.
 - Download progress, the update size up front, and a clear note if Android asks for install permission.
