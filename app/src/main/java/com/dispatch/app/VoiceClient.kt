@@ -248,7 +248,6 @@ class VoiceClient(
                 send(JSONObject().put("t", "signal").put("to", id).put("data", JSONObject().put("candidate", cand)))
             }
             override fun onAddStream(stream: MediaStream) {}
-            override fun onTrack(receiver: RtpReceiver, streams: Array<MediaStream>) {}
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {}
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
