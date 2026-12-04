@@ -1,5 +1,10 @@
 # Release Notes
 
+## 0.4.0
+- Map, Messages, History and Settings are now in the app (under More), like the console.
+- A two-tone alert plays when a new call comes in, and the new call is highlighted.
+- Listen: a channel light blinks when a new call lands on another channel; the list holds 300 calls with Load more.
+
 ## 0.3.2
 - Sharing a scanner call from Listen now sends the recording itself (a voice note), not a link.
 
