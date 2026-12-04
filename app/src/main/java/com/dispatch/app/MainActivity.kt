@@ -3,6 +3,7 @@ package com.dispatch.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -23,6 +24,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -1134,11 +1137,30 @@ class MainActivity : Activity() {
             shareWrap.minimumWidth = Ui.dp(this, 48)
             shareWrap.minimumHeight = Ui.dp(this, 48)
             shareWrap.setOnClickListener {
-                val send = Intent(Intent.ACTION_SEND)
-                send.type = "text/plain"
-                send.putExtra(Intent.EXTRA_SUBJECT, "Dispatch — scanner call")
-                send.putExtra(Intent.EXTRA_TEXT, c.url)
-                startActivity(Intent.createChooser(send, "Share this call"))
+                // Share the RECORDING ITSELF as a voice note — never a link.
+                if (!shareWrap.isEnabled) return@setOnClickListener
+                shareWrap.isEnabled = false
+                shareWrap.alpha = 0.35f
+                Toast.makeText(this, "Preparing recording…", Toast.LENGTH_SHORT).show()
+                player.downloadForShare(c) { f ->
+                    shareWrap.isEnabled = true
+                    shareWrap.alpha = 1f
+                    if (f == null) {
+                        Toast.makeText(this, "Couldn't get the recording — nothing sent.", Toast.LENGTH_LONG).show()
+                        return@downloadForShare
+                    }
+                    try {
+                        val uri = FileProvider.getUriForFile(this, packageName + ".files", f)
+                        val send = Intent(Intent.ACTION_SEND)
+                        send.type = "audio/mp4"
+                        send.putExtra(Intent.EXTRA_STREAM, uri)
+                        send.clipData = ClipData.newRawUri(f.name, uri)
+                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        startActivity(Intent.createChooser(send, "Share recording"))
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "Couldn't get the recording — nothing sent.", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
             r.addView(shareWrap, Ui.lp(Ui.dp(this, 48), Ui.dp(this, 48)))
             rowCard.addView(r)
