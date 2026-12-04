@@ -34,6 +34,13 @@ import kotlin.math.abs
  * queue, a forward-only watermark, and dedupe by id AND by simulcast copy
  * (same transmission under another talkgroup: start within 3s and duration
  * within 2s = the same call, played once).
+ *
+ * v0.4.0 parity with the console: the replay window reaches back to when
+ * this listening session started (or 2 hours, whichever is longer), the
+ * list holds up to 300 calls, "Load more" pages the window ~2 hours
+ * further back per tap, and an 18-second metadata-only watcher blinks the
+ * channel light of any non-selected channel where a NEW call lands (never
+ * in All mode, and the first look is a silent baseline).
  */
 class ListenPlayer(private val ctx: Context) {
 
@@ -78,6 +85,8 @@ class ListenPlayer(private val ctx: Context) {
         fun onStatus(text: String)
         fun onCallsChanged()
         fun onPlayingChanged()
+        /** A channel's activity light turned on/off (console blink parity). */
+        fun onActivityBlink(channelKey: String, on: Boolean)
     }
     var listener: Listener? = null
 
@@ -100,8 +109,25 @@ class ListenPlayer(private val ctx: Context) {
     private var playGen = 0
     private var polling = false
     private var loading = false
+    private var loadingMore = false
     private var liveWanted = false
     private val tgNames = HashMap<String, HashMap<Int, String>>()
+
+    // ---- replay window (console parity) ----
+    private val sessionStartMs = System.currentTimeMillis()
+    private var windowStartMs = 0L
+
+    // ---- activity watcher (console parity: 18s, metadata only) ----
+    private var watching = false
+    private var watchPrimed = false
+    private val watchSeen = HashMap<String, Long>()
+    private val blinking = HashSet<String>()
+    private val watchRunnable = object : Runnable {
+        override fun run() {
+            watchTick()
+            if (watching) main.postDelayed(this, 18000)
+        }
+    }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -121,6 +147,7 @@ class ListenPlayer(private val ctx: Context) {
 
     // ---------------- public control ----------------
     fun selectChannel(ch: Channel) {
+        clearBlink(ch.key)                 // selecting a channel clears its light
         if (ch == channel && calls.isNotEmpty()) return
         val wasLive = live
         stopAll()
@@ -135,6 +162,7 @@ class ListenPlayer(private val ctx: Context) {
     fun onHide() { stopAll() }
 
     fun release() {
+        stopWatcher()
         stopAll()
         try { mp.release() } catch (e: Exception) {}
     }
@@ -335,6 +363,36 @@ class ListenPlayer(private val ctx: Context) {
     }
 
     // ---------------- recent list ----------------
+    /**
+     * One system's calls with floorMs <= time < ceilMs, paging backwards via
+     * /calls/older (50 per page) until the oldest loaded call reaches the
+     * floor or a short page says the archive ran out — the console's
+     * scCollect. Channel filters apply; oldest tracking uses the raw rows so
+     * unclassifiable talkgroups don't stop the paging early.
+     */
+    private fun collect(sys: String, ch: Channel, floorMs: Long, ceilMs: Long): ArrayList<ScanCall> {
+        val out = ArrayList<ScanCall>()
+        var before = ceilMs
+        var pages = 0
+        while (pages < 60) {
+            pages++
+            val j = getJson(BASE + "/" + sys + "/calls/older?time=" + before)
+            val arr = j.optJSONArray("calls") ?: break
+            if (arr.length() == 0) break
+            var oldest = Long.MAX_VALUE
+            for (i in 0 until arr.length()) {
+                val raw = arr.getJSONObject(i)
+                val rawMs = parseTime(raw.optString("time"))
+                if (rawMs in 1 until oldest) oldest = rawMs
+                val c = parseCall(sys, raw) ?: continue
+                if (c.timeMs >= floorMs && c.timeMs < ceilMs && ch.accepts(sys, c.tgNum)) out.add(c)
+            }
+            if (oldest == Long.MAX_VALUE || oldest <= floorMs || arr.length() < 50) break
+            before = oldest
+        }
+        return out
+    }
+
     fun loadRecent(after: (() -> Unit)?) {
         if (loading) { after?.invoke(); return }
         loading = true
@@ -343,26 +401,11 @@ class ListenPlayer(private val ctx: Context) {
             val got = ArrayList<ScanCall>()
             try {
                 for (sys in ch.systems) ensureTgNames(sys)
-                for (sys in ch.systems) {
-                    var before = System.currentTimeMillis() + 1000
-                    var pages = 0
-                    while (pages < 3) {
-                        pages++
-                        val j = getJson(BASE + "/" + sys + "/calls/older?time=" + before)
-                        val arr = j.optJSONArray("calls") ?: break
-                        if (arr.length() == 0) break
-                        var oldest = Long.MAX_VALUE
-                        for (i in 0 until arr.length()) {
-                            val raw = arr.getJSONObject(i)
-                            val c = parseCall(sys, raw) ?: continue
-                            if (c.timeMs < oldest) oldest = c.timeMs
-                            if (ch.accepts(sys, c.tgNum)) got.add(c)
-                        }
-                        if (arr.length() < 50 || oldest == Long.MAX_VALUE) break
-                        before = oldest
-                        if (got.size >= 50) break
-                    }
-                }
+                // The window reaches back to when this session started — or
+                // 2 hours, whichever is longer (the console's scLoad floor).
+                val floor = minOf(System.currentTimeMillis() - 2 * 3600 * 1000L, sessionStartMs)
+                windowStartMs = floor
+                for (sys in ch.systems) got.addAll(collect(sys, ch, floor, System.currentTimeMillis() + 1000))
             } catch (e: Exception) { /* keep whatever we have; UI shows the empty note */ }
             main.post {
                 loading = false
@@ -381,6 +424,98 @@ class ListenPlayer(private val ctx: Context) {
                 pushStatus()
                 after?.invoke()
             }
+        }
+    }
+
+    /** Load more: page the window ~2 hours further back and append the older
+     *  calls (the console's scLoadMore). The list may grow past LIST_CAP this
+     *  way — the archive behind it reaches ~30 days. */
+    fun loadMore() {
+        if (loadingMore || loading) return
+        loadingMore = true
+        val ch = channel
+        thread {
+            val got = ArrayList<ScanCall>()
+            try {
+                for (sys in ch.systems) ensureTgNames(sys)
+                val floor = windowStartMs - 2 * 3600 * 1000L
+                for (sys in ch.systems) got.addAll(collect(sys, ch, floor, windowStartMs))
+                windowStartMs = floor
+            } catch (e: Exception) { /* keep the list as it is — the next tap retries */ }
+            main.post {
+                loadingMore = false
+                if (channel != ch) return@post
+                if (got.isNotEmpty()) {
+                    val byId = HashSet<String>()
+                    for (c in calls) byId.add(c.id)
+                    val merged = ArrayList<ScanCall>(calls)
+                    for (c in got.sortedByDescending { it.timeMs }) {
+                        if (!byId.add(c.id)) continue
+                        if (merged.any { sameCall(it, c) }) continue
+                        merged.add(c)
+                    }
+                    merged.sortByDescending { it.timeMs }
+                    calls.clear()
+                    calls.addAll(merged)
+                    listener?.onCallsChanged()
+                }
+            }
+        }
+    }
+
+    // ---------------- activity watcher (blink) ----------------
+    /** Start the 18s metadata-only watcher (console scWatchStart): the first
+     *  look primes the baseline — nothing blinks for calls already there. */
+    fun startWatcher() {
+        if (watching) return
+        watching = true
+        watchPrimed = false
+        watchSeen.clear()
+        main.post(watchRunnable)
+    }
+
+    fun stopWatcher() {
+        watching = false
+        main.removeCallbacks(watchRunnable)
+        for (k in ArrayList(blinking)) setBlink(k, false)
+    }
+
+    fun clearBlink(key: String) { if (blinking.contains(key)) setBlink(key, false) }
+
+    private fun setBlink(key: String, on: Boolean) {
+        if (on) blinking.add(key) else blinking.remove(key)
+        main.post { listener?.onActivityBlink(key, on) }
+    }
+
+    private fun watchTick() {
+        thread {
+            try {
+                val since = System.currentTimeMillis() - 10 * 60 * 1000L
+                val newest = HashMap<String, Long>()
+                for (sys in listOf("ocp25trs", "hatz")) {
+                    val j = getJson(BASE + "/" + sys + "/calls?time=" + URLEncoder.encode(iso(since), "UTF-8"))
+                    val arr = j.optJSONArray("calls") ?: continue
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val k = Channel.classify(sys, o.optInt("talkgroupNum", -1)) ?: continue
+                        val t = parseTime(o.optString("time"))
+                        if (t > (newest[k] ?: 0L)) newest[k] = t
+                    }
+                }
+                if (!watchPrimed) {           // first look = baseline, no blinking
+                    watchSeen.clear()
+                    watchSeen.putAll(newest)
+                    watchPrimed = true
+                    return@thread
+                }
+                for ((k, t) in newest) {
+                    if (t > (watchSeen[k] ?: 0L)) {
+                        watchSeen[k] = t
+                        // never blink the selected channel, never in All mode
+                        if (channel != Channel.ALL && channel.key != k) setBlink(k, true)
+                    }
+                }
+            } catch (e: Exception) { /* quiet — the next tick retries */ }
         }
     }
 
@@ -438,7 +573,7 @@ class ListenPlayer(private val ctx: Context) {
 
     companion object {
         private const val BASE = "https://api.openmhz.com"
-        private const val LIST_CAP = 80
+        private const val LIST_CAP = 300
 
         /** Simulcast dedupe: same transmission, different talkgroup/id —
          *  start times within 3s AND durations within 2s = the same call. */

@@ -17,8 +17,10 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -28,9 +30,14 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import android.widget.AdapterView
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.concurrent.thread
 
 /**
  * Dispatch — one app for both roles.
@@ -42,6 +49,14 @@ import java.util.Locale
  * with a big hold-to-talk button, and the new Listen (scanner) screen.
  * All backend calls, the voice protocol and the self-update flow are
  * unchanged from v0.2.0.
+ *
+ * v0.4.0: console parity — a More tab (both roles) leading to the Map
+ * (dispatcher: units + open calls, Leaflet/OSM in a WebView), Messages
+ * (the console's per-unit threads for dispatchers; unit ↔ dispatch for
+ * units), History (dispatcher: GET /api/history) and Settings (mode +
+ * call types, editable by the owner through POST /api/settings). A
+ * two-tone alert + card highlight fire for genuinely new calls, and
+ * Listen gains the console's channel activity lights.
  */
 class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
@@ -100,6 +115,46 @@ class MainActivity : Activity() {
     private var listenRealBtn: Button? = null
     private var listenRealCap: TextView? = null
     private val channelBtns = HashMap<String, Button>()
+    private val channelDots = HashMap<String, View>()
+    private val blinkKeys = HashSet<String>()
+    private var blinkPhase = false
+    private val blinkTicker = object : Runnable {
+        override fun run() {
+            blinkPhase = !blinkPhase
+            paintBlinkDots()
+            if (blinkKeys.isNotEmpty()) handler.postDelayed(this, 550)
+        }
+    }
+
+    // ---- messages (accumulated from the state poll, console-style cursor) ----
+    private var stateMessages = JSONArray()
+    private var lastMsgId = 0
+    private var myId = -1
+
+    // ---- new-call alert ----
+    private var alertBaselineDone = false
+    private val alertedCallIds = HashSet<Int>()
+    private val newCallIds = HashSet<Int>()       // highlighted until Calls is opened
+
+    // ---- more tab + map / messages / history / settings ----
+    private var moreBox: LinearLayout? = null
+    private var mapWeb: WebView? = null
+    private var mapInfo: TextView? = null
+    private var mapSig = ""
+    private val geoCache = HashMap<String, DoubleArray?>()
+    private val geoInFlight = HashSet<String>()
+    private var msgThreadBox: LinearLayout? = null
+    private var msgSpinnerCard: LinearLayout? = null
+    private var msgInput: EditText? = null
+    private var msgUnitIds: List<Int> = emptyList()
+    private var msgSelectedUnit = -1
+    private var msgSpinnerSig = ""
+    private var histBox: LinearLayout? = null
+    private var settingsBox: LinearLayout? = null
+    private var settingsSig = ""
+    private var settingsModeSel: String? = null
+    private val settingsModeBtns = HashMap<String, Button>()
+    private var settingsTypesField: EditText? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -108,6 +163,7 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() {
         poller?.let { handler.removeCallbacks(it) }
+        handler.removeCallbacks(blinkTicker)
         voice?.disconnect()
         listenPlayer?.release()
         super.onDestroy()
@@ -214,8 +270,17 @@ class MainActivity : Activity() {
         tabViews.clear(); navCells.clear(); currentTab = ""
         talkBuilt = false; listenBuilt = false
         dispCallsBox = null; unitsBox = null; unitCallsBox = null; groupBox = null
-        unitSegBtns.clear(); channelBtns.clear()
+        unitSegBtns.clear(); channelBtns.clear(); channelDots.clear()
+        blinkKeys.clear(); handler.removeCallbacks(blinkTicker)
         formSig = ""
+        stateMessages = JSONArray(); lastMsgId = 0; myId = -1
+        alertBaselineDone = false; alertedCallIds.clear(); newCallIds.clear()
+        moreBox = null; mapWeb = null; mapInfo = null; mapSig = ""
+        geoCache.clear(); geoInFlight.clear()
+        msgThreadBox = null; msgSpinnerCard = null; msgInput = null
+        msgUnitIds = emptyList(); msgSelectedUnit = -1; msgSpinnerSig = ""
+        histBox = null; settingsBox = null; settingsSig = ""; settingsModeSel = null
+        settingsModeBtns.clear(); settingsTypesField = null
 
         val rootCol = Ui.col(this)
         rootCol.setBackgroundColor(Ui.BG)
@@ -261,21 +326,28 @@ class MainActivity : Activity() {
         if (isDisp) {
             buildDispatchCallsTab(frame)
             buildUnitsTab(frame)
+            buildMapTab(frame)
         } else {
             buildUnitCallsTab(frame)
         }
         buildTalkTab(frame)
         buildListenTab(frame)
+        buildMessagesTab(frame)
+        buildHistoryTab(frame)
+        buildSettingsTab(frame)
+        buildMoreTab(frame)
 
         if (isDisp) {
             addNav(nav, "calls", R.drawable.ic_list, "Calls")
             addNav(nav, "talk", R.drawable.ic_mic, "Talk")
             addNav(nav, "listen", R.drawable.ic_radio, "Listen")
             addNav(nav, "units", R.drawable.ic_person, "Units")
+            addNav(nav, "more", R.drawable.ic_more, "More")
         } else {
             addNav(nav, "calls", R.drawable.ic_list, "Calls")
             addNav(nav, "talk", R.drawable.ic_mic, "Talk")
             addNav(nav, "listen", R.drawable.ic_radio, "Listen")
+            addNav(nav, "more", R.drawable.ic_more, "More")
         }
         setContentView(rootCol)
         // Connect the voice channel right away (as v0.2 did) so presence and
@@ -320,8 +392,12 @@ class MainActivity : Activity() {
     }
 
     private fun paintNav() {
+        // The More sub-screens (map / messages / history / settings) light
+        // up the More cell — they have no bottom-nav cell of their own.
+        val subScreen = currentTab == "map" || currentTab == "messages" ||
+            currentTab == "history" || currentTab == "settings"
         for ((key, cell) in navCells) {
-            val on = key == currentTab
+            val on = key == currentTab || (subScreen && key == "more")
             val color = if (on) Ui.GREEN else Ui.MUTED
             val iv = (cell.getChildAt(0) as LinearLayout).getChildAt(0) as android.widget.ImageView
             iv.setColorFilter(color)
@@ -331,13 +407,26 @@ class MainActivity : Activity() {
     }
 
     private fun showTab(key: String) {
-        if (currentTab == "listen" && key != "listen") listenPlayer?.onHide()
+        if (currentTab == "listen" && key != "listen") {
+            listenPlayer?.onHide()
+            listenPlayer?.stopWatcher()
+        }
         currentTab = key
         for ((k, v) in tabViews) v.visibility = if (k == key) View.VISIBLE else View.GONE
         paintNav()
         if (key == "talk") buildTalkOnce()
-        if (key == "listen") { buildListenOnce(); listenPlayer?.onShow() }
-        if (key == "calls" || key == "units") renderFromState()
+        if (key == "listen") { buildListenOnce(); listenPlayer?.onShow(); listenPlayer?.startWatcher() }
+        if (key == "calls") {
+            // Opening Calls acknowledges the new-call highlights.
+            if (newCallIds.isNotEmpty()) newCallIds.clear()
+            renderFromState()
+        }
+        if (key == "units") renderFromState()
+        if (key == "more") renderMore()
+        if (key == "map") renderMap()
+        if (key == "messages") renderMessages()
+        if (key == "history") loadHistory()
+        if (key == "settings") renderSettings()
     }
 
     private fun tabScroll(key: String, frame: FrameLayout, build: (LinearLayout) -> Unit): ScrollView {
@@ -357,6 +446,7 @@ class MainActivity : Activity() {
         try { stopService(Intent(this, LocationService::class.java)) } catch (e: Exception) {}
         voice?.disconnect(); voice = null
         listenPlayer?.release(); listenPlayer = null
+        blinkKeys.clear(); handler.removeCallbacks(blinkTicker)
         Api.clear(this)
         poller?.let { handler.removeCallbacks(it) }
         showLogin()
@@ -367,25 +457,74 @@ class MainActivity : Activity() {
         poller?.let { handler.removeCallbacks(it) }
         val r = object : Runnable {
             override fun run() {
-                Api.call(this@MainActivity, "GET", "/api/state?since=0") { code, j ->
-                    if (code == 200) runOnUiThread {
-                        stateUnits = j.optJSONArray("units") ?: JSONArray()
-                        stateCalls = j.optJSONArray("calls") ?: JSONArray()
-                        stateRadios = j.optJSONArray("radios") ?: JSONArray()
-                        val ct = j.optJSONArray("call_types")
-                        if (ct != null && ct.length() > 0) callTypes = List(ct.length()) { ct.optString(it) }
-                        isOwner = j.optBoolean("isOwner", false)
-                        statePeers = j.optJSONArray("peers") ?: JSONArray()
-                        stateMode = j.optString("mode", "dispatch")
-                        val me = j.optJSONObject("me")
-                        if (me != null) myStatus = me.optString("status", myStatus)
-                        renderFromState()
-                    }
-                }
+                refreshState()
                 handler.postDelayed(this, 8000)
             }
         }
         poller = r; handler.post(r)
+    }
+
+    /** One state fetch, on demand (also used right after sending a message). */
+    private fun refreshState() {
+        Api.call(this, "GET", "/api/state?since=" + lastMsgId) { code, j ->
+            if (code == 200) runOnUiThread { applyState(j) }
+        }
+    }
+
+    private fun applyState(j: JSONObject) {
+        stateUnits = j.optJSONArray("units") ?: JSONArray()
+        stateCalls = j.optJSONArray("calls") ?: JSONArray()
+        stateRadios = j.optJSONArray("radios") ?: JSONArray()
+        val ct = j.optJSONArray("call_types")
+        if (ct != null && ct.length() > 0) callTypes = List(ct.length()) { ct.optString(it) }
+        isOwner = j.optBoolean("isOwner", false)
+        statePeers = j.optJSONArray("peers") ?: JSONArray()
+        stateMode = j.optString("mode", "dispatch")
+        val me = j.optJSONObject("me")
+        if (me != null) {
+            myStatus = me.optString("status", myStatus)
+            myId = me.optInt("id", myId)
+        }
+        // Messages arrive by cursor (id > since), exactly like the console:
+        // accumulate them and advance the cursor to the highest id seen.
+        val msgs = j.optJSONArray("messages")
+        if (msgs != null) {
+            for (i in 0 until msgs.length()) {
+                val m = msgs.getJSONObject(i)
+                stateMessages.put(m)
+                val id = m.optInt("id")
+                if (id > lastMsgId) lastMsgId = id
+            }
+        }
+        detectNewCalls(stateCalls)
+        renderFromState()
+    }
+
+    /**
+     * New-call alert: the FIRST successful poll is the baseline (nothing
+     * alerts for calls already there). After that, a call id appearing for
+     * the first time alerts ONCE — the two-tone AlertTone plus a highlight
+     * that lasts until the Calls screen is opened. A dispatcher never
+     * alerts for calls he created himself; for a unit, every call in its
+     * list is assigned to it, so any new id is a new assignment.
+     */
+    private fun detectNewCalls(calls: JSONArray) {
+        val isDisp = Api.role(this) == "dispatch"
+        for (i in 0 until calls.length()) {
+            val c = calls.getJSONObject(i)
+            val st = c.optString("status")
+            if (st == "done" || st == "cancelled") continue
+            val id = c.optInt("id")
+            if (alertedCallIds.contains(id)) continue
+            alertedCallIds.add(id)
+            if (!alertBaselineDone) continue
+            val mine = isDisp && myId > 0 && c.optInt("created_by", -1) == myId
+            if (!mine) {
+                newCallIds.add(id)
+                AlertTone.play(this)
+            }
+        }
+        alertBaselineDone = true
     }
 
     private fun renderFromState() {
@@ -397,6 +536,12 @@ class MainActivity : Activity() {
         } else {
             renderUnitHome()
         }
+        // Keep the More sub-screens live while they are the visible tab
+        // (each render is guarded: map by marker signature, settings by a
+        // content signature, messages rebuild only the thread).
+        if (currentTab == "messages") renderMessages()
+        if (currentTab == "settings") renderSettings()
+        if (currentTab == "map") renderMap()
     }
 
     // ---- small shared helpers ----
@@ -581,6 +726,11 @@ class MainActivity : Activity() {
         val head = Ui.row(this)
         val title = Ui.text(this, c.optString("type", "General"), 16.5f, Ui.TEXT, true)
         head.addView(title, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight = 1f))
+        if (newCallIds.contains(c.optInt("id"))) {
+            card.background = Ui.rounded(this, Ui.SURFACE, 14, Ui.AMBER)
+            head.addView(Ui.chip(this, "NEW", Ui.RED),
+                Ui.lp(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, Ui.dp(this, 6), 0))
+        }
         if (c.optInt("priority", 2) == 1) {
             val urg = Ui.chip(this, "URGENT", Ui.RED)
             head.addView(urg, Ui.lp(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, Ui.dp(this, 6), 0))
@@ -780,6 +930,11 @@ class MainActivity : Activity() {
         val head = Ui.row(this)
         head.addView(Ui.text(this, c.optString("type", "General"), 16.5f, Ui.TEXT, true),
             Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight = 1f))
+        if (newCallIds.contains(c.optInt("id"))) {
+            card.background = Ui.rounded(this, Ui.SURFACE, 14, Ui.AMBER)
+            head.addView(Ui.chip(this, "NEW", Ui.RED),
+                Ui.lp(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, Ui.dp(this, 6), 0))
+        }
         if (c.optInt("priority", 2) == 1) {
             val urg = Ui.chip(this, "URGENT", Ui.RED)
             head.addView(urg, Ui.lp(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, Ui.dp(this, 6), 0))
@@ -991,9 +1146,21 @@ class MainActivity : Activity() {
             val r = Ui.row(this)
             r.setPadding(0, Ui.dp(this, 3), 0, Ui.dp(this, 3))
             for (ch in sub) {
+                // Each channel cell: an activity dot above the button. The
+                // dot blinks amber when a NEW call lands on a channel that
+                // is not selected (console parity); invisible otherwise.
+                val cell = Ui.col(this)
+                val dotRow = Ui.row(this)
+                dotRow.gravity = Gravity.CENTER
+                val dot = Ui.dot(this, Ui.AMBER, 10)
+                dot.visibility = View.INVISIBLE
+                dotRow.addView(dot)
+                cell.addView(dotRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 14)))
+                channelDots[ch.key] = dot
                 val b = Ui.segment(this, ch.label) { player.selectChannel(ch); paintChannels() }
                 channelBtns[ch.key] = b
-                r.addView(b, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(this, 3), 0, Ui.dp(this, 3), 0, 1f))
+                cell.addView(b, Ui.matchWrap())
+                r.addView(cell, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(this, 3), 0, Ui.dp(this, 3), 0, 1f))
             }
             col.addView(r)
         }
@@ -1037,6 +1204,17 @@ class MainActivity : Activity() {
             override fun onStatus(text: String) { listenStatus?.text = text }
             override fun onCallsChanged() { renderListenList() }
             override fun onPlayingChanged() { paintListenButton(); renderListenList() }
+            override fun onActivityBlink(channelKey: String, on: Boolean) {
+                val wasEmpty = blinkKeys.isEmpty()
+                if (on) blinkKeys.add(channelKey) else blinkKeys.remove(channelKey)
+                if (blinkKeys.isEmpty()) {
+                    handler.removeCallbacks(blinkTicker)
+                } else if (wasEmpty) {
+                    blinkPhase = true
+                    handler.post(blinkTicker)
+                }
+                paintBlinkDots()
+            }
         }
         paintChannels()
         paintListenReal()
@@ -1049,6 +1227,15 @@ class MainActivity : Activity() {
             Ui.paintSegment(this, b, player.channel.key == key, Ui.GREEN)
         }
         paintListenReal()
+    }
+
+    /** Amber blink for channels in [blinkKeys]; steady invisible otherwise. */
+    private fun paintBlinkDots() {
+        for ((key, dot) in channelDots) {
+            val active = blinkKeys.contains(key)
+            dot.visibility = if (active) View.VISIBLE else View.INVISIBLE
+            dot.alpha = if (!active || blinkPhase) 1f else 0.2f
+        }
     }
 
     private fun paintListenReal() {
@@ -1102,6 +1289,9 @@ class MainActivity : Activity() {
             box.addView(Ui.muted(this, "No calls yet on this channel — press LISTEN and new calls will appear here."))
             return
         }
+        val countLine = Ui.muted(this, player.calls.size.toString() + " calls since you started listening", 12.5f)
+        countLine.setPadding(0, 0, 0, Ui.dp(this, 8))
+        box.addView(countLine)
         for (c in player.calls) {
             val rowCard = Ui.card(this)
             val r = Ui.row(this)
@@ -1167,6 +1357,527 @@ class MainActivity : Activity() {
             rowCard.setOnClickListener { player.replay(c) }
             box.addView(rowCard)
         }
+        // The archive always reaches further back (~30 days) — Load more
+        // pages the window ~2 hours older per tap, like the console.
+        box.addView(Ui.ghostButton(this, "Load more calls") { player.loadMore() })
         listenScroll?.post { listenScroll?.scrollTo(0, scrollY) }
+    }
+
+    // ================= More tab =================
+    private fun buildMoreTab(frame: FrameLayout) {
+        tabScroll("more", frame) { col ->
+            col.addView(Ui.text(this, "More", 20f, Ui.TEXT, true))
+            col.addView(Ui.muted(this, "Everything else in the system — the same screens the console has."))
+            col.addView(Ui.spacer(this, 8))
+            val box = Ui.col(this)
+            moreBox = box
+            col.addView(box)
+        }
+    }
+
+    private fun renderMore() {
+        val box = moreBox ?: return
+        box.removeAllViews()
+        val isDisp = Api.role(this) == "dispatch"
+        if (isDisp) box.addView(moreItem(R.drawable.ic_map, "Map", "Units and open calls on the map") { showTab("map") })
+        box.addView(moreItem(R.drawable.ic_msg, "Messages", if (isDisp) "Message any unit" else "Messages with dispatch") { showTab("messages") })
+        box.addView(moreItem(R.drawable.ic_history, "History", "Finished calls, newest first") { showTab("history") })
+        box.addView(moreItem(R.drawable.ic_settings, "Settings", "System mode and call types") { showTab("settings") })
+        box.addView(moreItem(R.drawable.ic_update, "App updates", "Check for a newer version") { UpdateActivity.open(this) })
+    }
+
+    private fun moreItem(iconRes: Int, label: String, sub: String, go: () -> Unit): LinearLayout {
+        val card = Ui.card(this)
+        val r = Ui.row(this)
+        r.addView(Ui.icon(this, iconRes, Ui.GREEN, 26))
+        val texts = Ui.col(this)
+        texts.addView(Ui.text(this, label, 16.5f, Ui.TEXT, true))
+        texts.addView(Ui.muted(this, sub, 12.5f))
+        r.addView(texts, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(this, 12), 0, 0, 0, 1f))
+        r.addView(Ui.text(this, "›", 24f, Ui.FAINT, true))
+        card.addView(r)
+        card.setOnClickListener { go() }
+        return card
+    }
+
+    // ================= Map tab (dispatcher) =================
+    private fun buildMapTab(frame: FrameLayout) {
+        val root = Ui.col(this)
+        root.setBackgroundColor(Ui.BG)
+        val info = Ui.text(this, "", 12.5f, Ui.MUTED)
+        info.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 8))
+        mapInfo = info
+        root.addView(info)
+        val wv = WebView(this)
+        wv.settings.javaScriptEnabled = true
+        mapWeb = wv
+        root.addView(wv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.visibility = View.GONE
+        frame.addView(root, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        tabViews["map"] = root
+    }
+
+    private fun statusHex(status: String): String = when (status) {
+        "available", "done" -> "#00A884"
+        "busy", "on_scene", "new" -> "#E09C2C"
+        "en_route", "assigned" -> "#4AA3DF"
+        "accepted" -> "#9278E0"
+        else -> "#607484"
+    }
+
+    private fun renderMap() {
+        val wv = mapWeb ?: return
+        // Units plot from their last GPS in state. Open calls plot from
+        // their stored coordinates; a call without any (the app's create
+        // form does not geocode) is geocoded by address — Nominatim,
+        // cached in memory per address, the console's geocoder.
+        class Pt(val lat: Double, val lng: Double, val unit: Boolean, val tag: String,
+                 val color: String, val title: String, val sub: String)
+        val pts = ArrayList<Pt>()
+        var noLoc = 0
+        for (i in 0 until stateUnits.length()) {
+            val u = stateUnits.getJSONObject(i)
+            if (u.isNull("lat") || u.isNull("lng")) { noLoc++; continue }
+            val cs = u.optString("callsign")
+            pts.add(Pt(u.optDouble("lat"), u.optDouble("lng"), true, cs.take(3), statusHex(u.optString("status")),
+                cs + " " + u.optString("name"),
+                Ui.statusLabel(u.optString("status")) + " · " + agoText(u.optLong("last_seen", 0))))
+        }
+        var callPts = 0
+        for (i in 0 until stateCalls.length()) {
+            val c = stateCalls.getJSONObject(i)
+            val st = c.optString("status")
+            if (st == "done" || st == "cancelled") continue
+            var la: Double? = null
+            var ln: Double? = null
+            if (!c.isNull("lat") && !c.isNull("lng")) {
+                la = c.optDouble("lat"); ln = c.optDouble("lng")
+            } else {
+                val addr = c.optString("address")
+                if (addr.isNotEmpty()) {
+                    val g = geoCache[addr]
+                    if (g != null) { la = g[0]; ln = g[1] } else geocode(addr)
+                }
+            }
+            if (la != null && ln != null) {
+                callPts++
+                pts.add(Pt(la, ln, false, "", "", "Call #" + c.optInt("id") + " " + c.optString("type", "General"),
+                    c.optString("address") + " · " + Ui.statusLabel(st)))
+            }
+        }
+        mapInfo?.text = pts.size.toString() + " on the map · " + callPts + " open calls" +
+            (if (noLoc > 0) "\n" + noLoc + " units without a location yet" else "") +
+            "\n● Available  ● Busy  ● En route  ● On scene — pins are open calls"
+        // Reload the page only when the markers actually changed, so the
+        // 8-second poll doesn't churn the map under the user's fingers.
+        val sig = pts.joinToString("|") { it.lat.toString() + "," + it.lng.toString() + "," + it.title + "," + it.sub }
+        if (sig == mapSig) return
+        mapSig = sig
+        val arr = JSONArray()
+        for (p in pts) {
+            arr.put(JSONObject()
+                .put("lat", p.lat).put("lng", p.lng).put("unit", p.unit)
+                .put("tag", p.tag).put("color", p.color).put("title", p.title).put("sub", p.sub))
+        }
+        wv.loadDataWithBaseURL("https://unpkg.com/", mapHtml(arr.toString()), "text/html", "UTF-8", null)
+    }
+
+    private fun geocode(addr: String) {
+        if (geoCache.containsKey(addr)) return
+        if (!geoInFlight.add(addr)) return
+        thread {
+            var pt: DoubleArray? = null
+            try {
+                val conn = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" +
+                    URLEncoder.encode(addr, "UTF-8")).openConnection() as HttpURLConnection
+                conn.connectTimeout = 10000
+                conn.readTimeout = 10000
+                conn.setRequestProperty("User-Agent", "DispatchApp")
+                val text = conn.inputStream.bufferedReader().readText()
+                val arr = JSONArray(text)
+                if (arr.length() > 0) {
+                    val o = arr.getJSONObject(0)
+                    pt = doubleArrayOf(o.getDouble("lat"), o.getDouble("lon"))
+                }
+            } catch (e: Exception) { /* no pin for this address */ }
+            geoCache[addr] = pt
+            geoInFlight.remove(addr)
+            runOnUiThread { if (currentTab == "map") renderMap() }
+        }
+    }
+
+    private fun mapHtml(pointsJson: String): String = """
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>html,body{margin:0;padding:0;background:#0B1520}#map{position:absolute;top:0;bottom:0;left:0;right:0}</style>
+</head><body><div id="map"></div><script>
+var map = L.map('map').setView([40.7,-73.95], 11);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);
+L.Icon.Default.prototype.options.imagePath = 'https://unpkg.com/leaflet@1.9.4/dist/images/';
+var pts = $pointsJson;
+var bounds = [];
+pts.forEach(function(p){
+  var m;
+  if (p.unit) {
+    var html = '<div style="background:'+p.color+';color:#fff;font-weight:800;border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;font-size:11px">'+p.tag+'</div>';
+    m = L.marker([p.lat,p.lng],{icon:L.divIcon({html:html,className:'',iconSize:[26,26]})});
+  } else { m = L.marker([p.lat,p.lng]); }
+  m.addTo(map).bindPopup('<b>'+p.title+'</b><br>'+p.sub);
+  bounds.push([p.lat,p.lng]);
+});
+if (bounds.length === 1) map.setView(bounds[0], 14);
+else if (bounds.length > 1) map.fitBounds(bounds, {padding:[30,30]});
+</script></body></html>
+"""
+
+    // ================= Messages tab =================
+    private fun buildMessagesTab(frame: FrameLayout) {
+        val isDisp = Api.role(this) == "dispatch"
+        tabScroll("messages", frame) { col ->
+            col.addView(Ui.text(this, "Messages", 20f, Ui.TEXT, true))
+            col.addView(Ui.spacer(this, 6))
+            if (isDisp) {
+                val card = Ui.card(this)
+                msgSpinnerCard = card
+                col.addView(card)
+            }
+            val threadBox = Ui.col(this)
+            msgThreadBox = threadBox
+            col.addView(threadBox)
+            col.addView(Ui.spacer(this, 4))
+            val compose = Ui.card(this)
+            val input = Ui.field(this, "Message", if (isDisp) "Message to the unit" else "Message to dispatch")
+            msgInput = input
+            compose.addView(input)
+            compose.addView(Ui.button(this, "Send") { sendMessage() })
+            col.addView(compose)
+        }
+    }
+
+    private fun sendMessage() {
+        val input = msgInput ?: return
+        val text = input.text.toString().trim()
+        if (text.isEmpty()) return
+        val b = JSONObject().put("body", text)
+        if (Api.role(this) == "dispatch") {
+            if (msgSelectedUnit <= 0) {
+                Toast.makeText(this, "Pick a unit first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            b.put("to_unit_id", msgSelectedUnit)
+        }
+        // A unit's message always goes to dispatch: the backend forces
+        // to_unit_id to null for unit senders.
+        Api.call(this, "POST", "/api/messages", b) { code, _ ->
+            runOnUiThread {
+                if (code == 200) {
+                    input.text.clear()
+                    refreshState()
+                } else Toast.makeText(this, "Could not send the message", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun renderMessages() {
+        val threadBox = msgThreadBox ?: return
+        val isDisp = Api.role(this) == "dispatch"
+        if (isDisp) renderMsgSpinner()
+        threadBox.removeAllViews()
+        if (isDisp && stateUnits.length() == 0) {
+            threadBox.addView(Ui.muted(this, "No units yet."))
+            return
+        }
+        if (isDisp && msgSelectedUnit <= 0) {
+            threadBox.addView(Ui.muted(this, "Pick a unit to see your messages with them."))
+            return
+        }
+        var any = false
+        for (i in 0 until stateMessages.length()) {
+            val m = stateMessages.getJSONObject(i)
+            if (!messageVisible(m, isDisp)) continue
+            any = true
+            threadBox.addView(messageRow(m))
+        }
+        if (!any) threadBox.addView(Ui.muted(this,
+            if (isDisp) "No messages with this unit yet." else "No messages yet — write to dispatch below."))
+    }
+
+    /** The console's thread rule: a dispatcher's thread with unit U holds
+     *  U's messages and dispatch's messages TO U; a unit sees its own sent
+     *  messages and dispatch's messages to it (the backend scopes the
+     *  unit's state the same way). */
+    private fun messageVisible(m: JSONObject, isDisp: Boolean): Boolean {
+        val fk = m.optString("from_kind")
+        val toMe = !m.isNull("to_unit_id") && m.optInt("to_unit_id") == (if (isDisp) msgSelectedUnit else myId)
+        return if (isDisp)
+            (fk == "unit" && m.optInt("from_id") == msgSelectedUnit) || (fk == "dispatch" && toMe)
+        else
+            (fk == "unit" && m.optInt("from_id") == myId) || (fk == "dispatch" && toMe)
+    }
+
+    private fun messageRow(m: JSONObject): LinearLayout {
+        val fk = m.optString("from_kind")
+        val mine = fk == Api.role(this)
+        val card = Ui.card(this)
+        if (mine) card.background = Ui.rounded(this, Ui.SURFACE2, 14, Ui.STROKE)
+        val who = when {
+            fk == "dispatch" -> "Dispatch"
+            myId > 0 && m.optInt("from_id") == myId -> "You"
+            else -> unitLabel(m.optInt("from_id"))
+        }
+        card.addView(Ui.text(this, who + " · " + fmtClock(m.optLong("at")), 12f, if (mine) Ui.GREEN else Ui.MUTED, true))
+        val bodyT = Ui.text(this, m.optString("body"), 15f)
+        bodyT.setPadding(0, Ui.dp(this, 3), 0, 0)
+        card.addView(bodyT)
+        return card
+    }
+
+    private fun renderMsgSpinner() {
+        val card = msgSpinnerCard ?: return
+        val ids = ArrayList<Int>()
+        val names = ArrayList<String>()
+        for (i in 0 until stateUnits.length()) {
+            val u = stateUnits.getJSONObject(i)
+            ids.add(u.getInt("id"))
+            names.add(u.optString("callsign") + " — " + u.optString("name"))
+        }
+        val sig = ids.joinToString(",")
+        if (sig == msgSpinnerSig && card.childCount > 0) return
+        msgSpinnerSig = sig
+        msgUnitIds = ids
+        if (!ids.contains(msgSelectedUnit)) msgSelectedUnit = ids.firstOrNull() ?: -1
+        card.removeAllViews()
+        val lab = Ui.text(this, "Unit", 13f, Ui.MUTED, true)
+        lab.setPadding(0, 0, 0, Ui.dp(this, 4))
+        card.addView(lab)
+        if (ids.isEmpty()) {
+            card.addView(Ui.muted(this, "No units yet."))
+            return
+        }
+        val sp = Spinner(this)
+        styleSpinner(sp)
+        sp.adapter = darkSpinner(names)
+        val sel = ids.indexOf(msgSelectedUnit)
+        if (sel >= 0) sp.setSelection(sel)
+        sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                val nu = msgUnitIds.getOrNull(pos) ?: -1
+                if (nu != msgSelectedUnit) { msgSelectedUnit = nu; renderMessages() }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        card.addView(sp)
+    }
+
+    // ================= History tab =================
+    private fun buildHistoryTab(frame: FrameLayout) {
+        tabScroll("history", frame) { col ->
+            col.addView(Ui.text(this, "History", 20f, Ui.TEXT, true))
+            col.addView(Ui.muted(this, "Every call, newest first — finished ones included."))
+            col.addView(Ui.spacer(this, 8))
+            val box = Ui.col(this)
+            histBox = box
+            col.addView(box)
+        }
+    }
+
+    private fun loadHistory() {
+        val box = histBox ?: return
+        if (Api.role(this) != "dispatch") {
+            // The backend's history endpoint is dispatcher-only and a
+            // unit's state never includes its finished calls — there is
+            // nothing honest to list for a unit, so say so plainly.
+            box.removeAllViews()
+            box.addView(Ui.muted(this, "History is kept at dispatch — finished calls are not listed for units."))
+            return
+        }
+        box.removeAllViews()
+        box.addView(Ui.muted(this, "Loading…"))
+        Api.call(this, "GET", "/api/history?since=0") { code, j ->
+            runOnUiThread {
+                box.removeAllViews()
+                val arr = if (code == 200) j.optJSONArray("calls") ?: JSONArray() else JSONArray()
+                if (arr.length() == 0) {
+                    box.addView(Ui.muted(this, "No calls yet."))
+                    return@runOnUiThread
+                }
+                for (i in 0 until arr.length()) box.addView(historyCard(arr.getJSONObject(i)))
+            }
+        }
+    }
+
+    private fun historyCard(c: JSONObject): LinearLayout {
+        val card = Ui.card(this)
+        val st = c.optString("status")
+        val r = Ui.row(this)
+        val bar = View(this)
+        bar.background = Ui.rounded(this, Ui.statusColor(st), 3)
+        r.addView(bar, LinearLayout.LayoutParams(Ui.dp(this, 5), LinearLayout.LayoutParams.MATCH_PARENT))
+        val texts = Ui.col(this)
+        val head = Ui.row(this)
+        head.addView(Ui.text(this, c.optString("type", "General"), 16f, Ui.TEXT, true),
+            Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight = 1f))
+        head.addView(Ui.chip(this, Ui.statusLabel(st), Ui.statusColor(st)))
+        texts.addView(head)
+        val addr = Ui.text(this, c.optString("address").ifEmpty { "—" }, 15f)
+        addr.setPadding(0, Ui.dp(this, 4), 0, 0)
+        texts.addView(addr)
+        val unitTxt = if (c.has("assigned_unit_id") && !c.isNull("assigned_unit_id"))
+            "Unit " + unitLabel(c.getInt("assigned_unit_id")) else "Unassigned"
+        val meta = Ui.muted(this, "#" + c.optInt("id") + " · " + fmtDayTime(c.optLong("created_at")) + " · " + unitTxt, 12.5f)
+        meta.setPadding(0, Ui.dp(this, 3), 0, 0)
+        texts.addView(meta)
+        if (c.optString("details").isNotEmpty()) {
+            val d = Ui.text(this, c.optString("details"), 13.5f, Ui.MUTED)
+            d.setPadding(0, Ui.dp(this, 2), 0, 0)
+            texts.addView(d)
+        }
+        if (c.optString("caller_name").isNotEmpty()) {
+            texts.addView(Ui.muted(this, c.optString("caller_name") + "  " + c.optString("caller_phone"), 12.5f))
+        }
+        r.addView(texts, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(this, 10), 0, 0, 0, 1f))
+        card.addView(r)
+        return card
+    }
+
+    private fun fmtDayTime(epochSec: Long): String =
+        SimpleDateFormat("MMM d, h:mm a", Locale.US).format(Date(epochSec * 1000))
+
+    // ================= Settings tab =================
+    private fun buildSettingsTab(frame: FrameLayout) {
+        tabScroll("settings", frame) { col ->
+            col.addView(Ui.text(this, "Settings", 20f, Ui.TEXT, true))
+            col.addView(Ui.spacer(this, 6))
+            val box = Ui.col(this)
+            settingsBox = box
+            col.addView(box)
+        }
+    }
+
+    private fun modeLabel(mode: String): String = when (mode) {
+        "group" -> "Group trip"
+        "radio" -> "Radio / dispatch voice"
+        else -> "Dispatch"
+    }
+    private fun modeDesc(mode: String): String = when (mode) {
+        "group" -> "Everyone travelling together: member directory, tap-to-call anyone, see the group on the map."
+        "radio" -> "Talk channel: see who is talking, dispatcher can break in over anyone, broadcast to all."
+        else -> "Calls go out to units; a unit accepts and works the call."
+    }
+
+    private fun renderSettings() {
+        val box = settingsBox ?: return
+        val isDisp = Api.role(this) == "dispatch"
+        val label = Api.prefs(this).getString("label", "") ?: ""
+        // Rebuild only when the underlying facts change — a poll must never
+        // wipe the owner's half-typed call types or mode pick.
+        val sig = label + "|" + isDisp + "|" + isOwner + "|" + stateMode + "|" + callTypes.joinToString(",")
+        if (sig == settingsSig && box.childCount > 0) return
+        settingsSig = sig
+        box.removeAllViews()
+        settingsModeBtns.clear()
+        settingsTypesField = null
+
+        // account
+        val acct = Ui.card(this)
+        acct.addView(Ui.text(this, label.ifEmpty { "Signed in" }, 17f, Ui.TEXT, true))
+        acct.addView(Ui.muted(this, (if (isDisp) "Dispatcher" else "Unit") + (if (isDisp && isOwner) " · Owner" else ""), 13f))
+        box.addView(acct)
+
+        // system mode
+        val modeCard = Ui.card(this)
+        modeCard.addView(Ui.text(this, "System mode", 16f, Ui.TEXT, true))
+        modeCard.addView(Ui.muted(this, "How the whole system works — console and apps follow this.", 12.5f))
+        if (isDisp && isOwner) {
+            settingsModeSel = stateMode
+            val desc = Ui.muted(this, modeDesc(stateMode), 12.5f)
+            val segRow = Ui.row(this)
+            segRow.background = Ui.rounded(this, Ui.SURFACE2, 12, Ui.STROKE)
+            segRow.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4))
+            for ((m, lab) in listOf("dispatch" to "Dispatch", "group" to "Group", "radio" to "Radio")) {
+                val b = Ui.segment(this, lab) {
+                    settingsModeSel = m
+                    desc.text = modeDesc(m)
+                    paintSettingsMode()
+                }
+                settingsModeBtns[m] = b
+                segRow.addView(b, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(this, 2), 0, Ui.dp(this, 2), 0, 1f))
+            }
+            modeCard.addView(Ui.spacer(this, 8))
+            modeCard.addView(segRow)
+            desc.setPadding(0, Ui.dp(this, 8), 0, 0)
+            modeCard.addView(desc)
+            modeCard.addView(Ui.button(this, "Save mode") {
+                val m = settingsModeSel ?: stateMode
+                Api.call(this, "POST", "/api/settings", JSONObject().put("mode", m)) { code, j ->
+                    runOnUiThread {
+                        if (code == 200) {
+                            Toast.makeText(this, "Saved — the whole system now works in " + m + " mode.", Toast.LENGTH_LONG).show()
+                            settingsSig = ""
+                            refreshState()
+                        } else Toast.makeText(this, j.optString("error", "Could not save"), Toast.LENGTH_LONG).show()
+                    }
+                }
+            })
+            paintSettingsMode()
+        } else {
+            val cur = Ui.text(this, modeLabel(stateMode), 15f, Ui.TEXT, true)
+            cur.setPadding(0, Ui.dp(this, 8), 0, 0)
+            modeCard.addView(cur)
+            modeCard.addView(Ui.muted(this, modeDesc(stateMode), 12.5f))
+            if (isDisp) {
+                val note = Ui.muted(this, "Owner only — change in the console.", 12.5f)
+                note.setPadding(0, Ui.dp(this, 6), 0, 0)
+                modeCard.addView(note)
+            }
+        }
+        box.addView(modeCard)
+
+        // call types — only dispatchers receive them in state
+        if (isDisp) {
+            val typesCard = Ui.card(this)
+            typesCard.addView(Ui.text(this, "Call types", 16f, Ui.TEXT, true))
+            typesCard.addView(Ui.muted(this, "One type per line. These appear in the New Call form and in the unit app.", 12.5f))
+            if (isOwner) {
+                val field = Ui.field(this, "Call types", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+                field.setText(callTypes.joinToString("\n"))
+                field.minHeight = Ui.dp(this, 130)
+                field.gravity = Gravity.TOP or Gravity.START
+                settingsTypesField = field
+                typesCard.addView(Ui.spacer(this, 6))
+                typesCard.addView(field)
+                typesCard.addView(Ui.button(this, "Save call types") {
+                    val types = field.text.toString().split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                    if (types.isEmpty()) {
+                        Toast.makeText(this, "Keep at least one call type", Toast.LENGTH_SHORT).show()
+                        return@button
+                    }
+                    val arr = JSONArray()
+                    for (t in types) arr.put(t)
+                    Api.call(this, "POST", "/api/settings", JSONObject().put("call_types", arr)) { code, j ->
+                        runOnUiThread {
+                            if (code == 200) {
+                                Toast.makeText(this, "Saved.", Toast.LENGTH_SHORT).show()
+                                settingsSig = ""
+                                refreshState()
+                            } else Toast.makeText(this, j.optString("error", "Could not save"), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                })
+            } else {
+                val list = Ui.muted(this, callTypes.joinToString("\n"), 13.5f)
+                list.setPadding(0, Ui.dp(this, 6), 0, 0)
+                typesCard.addView(list)
+                val note = Ui.muted(this, "Owner only — change in the console.", 12.5f)
+                note.setPadding(0, Ui.dp(this, 6), 0, 0)
+                typesCard.addView(note)
+            }
+            box.addView(typesCard)
+        }
+    }
+
+    private fun paintSettingsMode() {
+        for ((m, b) in settingsModeBtns) Ui.paintSegment(this, b, (settingsModeSel ?: stateMode) == m, Ui.GREEN)
     }
 }
