@@ -159,7 +159,7 @@ class MainActivity : Activity() {
         val formCard = Ui.card(this)
         col.addView(formCard)
         val f1 = Ui.labelledField(this, formCard, "Name / Callsign", "e.g. U1")
-        val f2 = Ui.labelledField(this, formCard, "PIN / Password", "Your PIN", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIANT_PASSWORD)
+        val f2 = Ui.labelledField(this, formCard, "PIN / Password", "Your PIN", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
         val err = Ui.text(this, "", 13.5f, Ui.RED)
         err.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 2))
         col.addView(err)
@@ -168,8 +168,8 @@ class MainActivity : Activity() {
             Ui.paintSegment(this, bDisp, role == "dispatch", Ui.GREEN)
             f1.hint = if (role == "unit") "e.g. U1" else "Dispatcher name"
             f2.hint = if (role == "unit") "Your PIN" else "Your password"
-            f2.inputType = if (role == "unit") InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIANT_PASSWORD
-                           else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIANT_PASSWORD
+            f2.inputType = if (role == "unit") InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                           else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         bUnit.setOnClickListener { role = "unit"; paintRole() }
         bDisp.setOnClickListener { role = "dispatch"; paintRole() }
