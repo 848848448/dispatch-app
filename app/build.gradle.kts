@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.dispatch.app"
     compileSdk = 34
-    defaultConfig { applicationId = "com.dispatch.app"; minSdk = 26; targetSdk = 34; versionCode = 6; versionName = "0.4.0" }
+    defaultConfig { applicationId = "com.dispatch.app"; minSdk = 26; targetSdk = 34; versionCode = 7; versionName = "0.5.0" }
     signingConfigs { create("release") { storeFile = file("keystore.p12"); storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""; keyAlias = "dispatch"; keyPassword = System.getenv("KEY_PASSWORD") ?: System.getenv("KEYSTORE_PASSWORD") ?: "" } }
     buildTypes { release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("release") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
