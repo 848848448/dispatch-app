@@ -1,5 +1,9 @@
 # Release Notes
 
+## 0.5.0
+- New Recordings screen (under More): every radio transmission the desk gateway hears lands as a voice note — who spoke and when — tap to hear it again.
+- Gateway mode now records the fleet channel while it is on: a recording switch and a live RECORDING indicator in the Talk tab.
+
 ## 0.4.0
 - Map, Messages, History and Settings are now in the app (under More), like the console.
 - A two-tone alert plays when a new call comes in, and the new call is highlighted.
