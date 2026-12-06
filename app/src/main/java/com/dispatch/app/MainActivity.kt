@@ -31,6 +31,7 @@ import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import android.widget.AdapterView
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -86,6 +87,18 @@ class MainActivity : Activity() {
     private var talkPtt: Button? = null
     private var talkGateway: Button? = null
     private var gatewayOn = false
+    private var gatewayRecorder: GatewayRecorder? = null
+    private var recToggleBtn: Button? = null
+    private var recOn = true
+    private var recIndicator: TextView? = null
+
+    // ---- recordings ----
+    private var recBox: LinearLayout? = null
+    private var recStatus: TextView? = null
+    private var recListData = JSONArray()
+    private var recPlayer: android.media.MediaPlayer? = null
+    private var recPlayingId = -1
+    private val recHttp = okhttp3.OkHttpClient()
 
     // ---- dispatcher calls tab ----
     private var dispCallsBox: LinearLayout? = null
@@ -281,6 +294,8 @@ class MainActivity : Activity() {
         msgUnitIds = emptyList(); msgSelectedUnit = -1; msgSpinnerSig = ""
         histBox = null; settingsBox = null; settingsSig = ""; settingsModeSel = null
         settingsModeBtns.clear(); settingsTypesField = null
+        recBox = null; recStatus = null; recListData = JSONArray(); recPlayingId = -1
+        gatewayRecorder?.stop(); gatewayRecorder = null; recToggleBtn = null; recIndicator = null; recOn = true
 
         val rootCol = Ui.col(this)
         rootCol.setBackgroundColor(Ui.BG)
@@ -334,6 +349,7 @@ class MainActivity : Activity() {
         buildListenTab(frame)
         buildMessagesTab(frame)
         buildHistoryTab(frame)
+        buildRecordingsTab(frame)
         buildSettingsTab(frame)
         buildMoreTab(frame)
 
@@ -395,7 +411,7 @@ class MainActivity : Activity() {
         // The More sub-screens (map / messages / history / settings) light
         // up the More cell — they have no bottom-nav cell of their own.
         val subScreen = currentTab == "map" || currentTab == "messages" ||
-            currentTab == "history" || currentTab == "settings"
+            currentTab == "history" || currentTab == "recordings" || currentTab == "settings"
         for ((key, cell) in navCells) {
             val on = key == currentTab || (subScreen && key == "more")
             val color = if (on) Ui.GREEN else Ui.MUTED
@@ -426,6 +442,7 @@ class MainActivity : Activity() {
         if (key == "map") renderMap()
         if (key == "messages") renderMessages()
         if (key == "history") loadHistory()
+        if (key == "recordings") loadRecordings()
         if (key == "settings") renderSettings()
     }
 
@@ -446,6 +463,9 @@ class MainActivity : Activity() {
         try { stopService(Intent(this, LocationService::class.java)) } catch (e: Exception) {}
         voice?.disconnect(); voice = null
         listenPlayer?.release(); listenPlayer = null
+        gatewayRecorder?.stop(); gatewayRecorder = null
+        try { recPlayer?.release() } catch (e: Exception) {}
+        recPlayer = null; recPlayingId = -1
         blinkKeys.clear(); handler.removeCallbacks(blinkTicker)
         Api.clear(this)
         poller?.let { handler.removeCallbacks(it) }
@@ -1059,12 +1079,27 @@ class MainActivity : Activity() {
                 gatewayOn = !gatewayOn
                 voice?.setGateway(gatewayOn)
                 paintTalk()
+                syncGatewayRecorder()
             }
             talkGateway = gw
             col.addView(gw)
             val note = Ui.muted(this, "Gateway mode: this phone bridges one radio into the channel. Keep the phone near the radio (cable or Bluetooth) and it holds the channel open for the radio.", 12.5f)
             note.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 4))
             col.addView(note)
+            val recT = Ui.ghostButton(this, "Gateway recording: ON") {
+                recOn = !recOn
+                paintTalk()
+                syncGatewayRecorder()
+            }
+            recToggleBtn = recT
+            col.addView(recT)
+            val recNote = Ui.muted(this, "While gateway mode is on, every transmission this phone hears on the radio is saved as a voice note in Recordings (More tab) — with the time and who spoke.", 12.5f)
+            recNote.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 4))
+            col.addView(recNote)
+            val ind = Ui.text(this, "", 13.5f, Ui.RED, true)
+            ind.visibility = View.GONE
+            recIndicator = ind
+            col.addView(ind)
         }
 
         col.addView(Ui.section(this, "On the channel"))
@@ -1118,6 +1153,32 @@ class MainActivity : Activity() {
             b.text = if (talking) "YOU ARE TALKING — RELEASE TO STOP" else "HOLD TO TALK"
         }
         talkGateway?.let { b -> b.text = if (gatewayOn) "Gateway mode: ON — tap to turn off" else "Gateway mode: OFF" }
+        recToggleBtn?.let { b -> b.text = if (recOn) "Gateway recording: ON" else "Gateway recording: OFF" }
+    }
+
+    /** Recording runs only while gateway mode AND the recording switch are on. */
+    private fun syncGatewayRecorder() {
+        val want = gatewayOn && recOn
+        if (want && gatewayRecorder == null) {
+            val rec = GatewayRecorder(this, Api.token(this))
+            rec.listener = object : GatewayRecorder.Listener {
+                override fun onCapturing(capturing: Boolean) {
+                    runOnUiThread {
+                        recIndicator?.visibility = if (capturing) View.VISIBLE else View.GONE
+                        if (capturing) recIndicator?.text = "● RECORDING — radio transmission"
+                    }
+                }
+                override fun onStatus(text: String) {
+                    runOnUiThread { Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show() }
+                }
+            }
+            gatewayRecorder = rec
+            rec.start()
+        } else if (!want && gatewayRecorder != null) {
+            gatewayRecorder?.stop()
+            gatewayRecorder = null
+            recIndicator?.visibility = View.GONE
+        }
     }
 
     // ================= Listen tab =================
@@ -1382,6 +1443,7 @@ class MainActivity : Activity() {
         if (isDisp) box.addView(moreItem(R.drawable.ic_map, "Map", "Units and open calls on the map") { showTab("map") })
         box.addView(moreItem(R.drawable.ic_msg, "Messages", if (isDisp) "Message any unit" else "Messages with dispatch") { showTab("messages") })
         box.addView(moreItem(R.drawable.ic_history, "History", "Finished calls, newest first") { showTab("history") })
+        if (isDisp) box.addView(moreItem(R.drawable.ic_mic, "Recordings", "Hear back every radio transmission") { showTab("recordings") })
         box.addView(moreItem(R.drawable.ic_settings, "Settings", "System mode and call types") { showTab("settings") })
         box.addView(moreItem(R.drawable.ic_update, "App updates", "Check for a newer version") { UpdateActivity.open(this) })
     }
@@ -1743,6 +1805,132 @@ else if (bounds.length > 1) map.fitBounds(bounds, {padding:[30,30]});
 
     private fun fmtDayTime(epochSec: Long): String =
         SimpleDateFormat("MMM d, h:mm a", Locale.US).format(Date(epochSec * 1000))
+
+    // ================= Recordings tab =================
+    private fun buildRecordingsTab(frame: FrameLayout) {
+        tabScroll("recordings", frame) { col ->
+            col.addView(Ui.text(this, "Recordings", 20f, Ui.TEXT, true))
+            col.addView(Ui.muted(this, "Every transmission the desk gateway hears on the fleet channel, as a voice note — who spoke and when. Recordings exist only while a gateway phone is connected with gateway mode on."))
+            col.addView(Ui.spacer(this, 8))
+            val st = Ui.muted(this, "", 12.5f)
+            recStatus = st
+            col.addView(st)
+            val box = Ui.col(this)
+            recBox = box
+            col.addView(box)
+        }
+    }
+
+    private fun loadRecordings() {
+        val box = recBox ?: return
+        if (Api.role(this) != "dispatch") {
+            // The recordings endpoints are dispatcher-only (they are the
+            // dispatch desk's voice notes) — say so plainly for units.
+            box.removeAllViews()
+            box.addView(Ui.muted(this, "Recordings are kept at dispatch — gateway voice notes are not listed for units."))
+            return
+        }
+        recStatus?.text = "Loading…"
+        Api.call(this, "GET", "/api/recs?limit=100") { code, j ->
+            runOnUiThread {
+                if (code == 200) {
+                    recListData = j.optJSONArray("recs") ?: JSONArray()
+                    recStatus?.text = if (recListData.length() == 0) "" else
+                        recListData.length().toString() + " recordings · newest first · the newest 500 are kept"
+                } else {
+                    recStatus?.text = "Couldn't load recordings."
+                }
+                renderRecList()
+            }
+        }
+    }
+
+    private fun renderRecList() {
+        val box = recBox ?: return
+        box.removeAllViews()
+        if (recListData.length() == 0) {
+            box.addView(Ui.muted(this, "No recordings yet. When the gateway phone hears a transmission on the fleet channel, it lands here as a voice note."))
+            return
+        }
+        for (i in 0 until recListData.length()) box.addView(recCard(recListData.getJSONObject(i)))
+    }
+
+    private fun recCard(r: JSONObject): LinearLayout {
+        val card = Ui.card(this)
+        val id = r.getInt("id")
+        val isPlaying = id == recPlayingId && (try { recPlayer?.isPlaying == true } catch (e: Exception) { false })
+        val row = Ui.row(this)
+        val btn = Ui.smallButton(this, if (isPlaying) "Pause" else "Play", if (isPlaying) Ui.RED else Ui.GREEN) { toggleRecPlay(id) }
+        btn.setCompoundDrawablesWithIntrinsicBounds(iconDrawable(R.drawable.ic_play, Color.WHITE), null, null, null)
+        btn.compoundDrawablePadding = Ui.dp(this, 6)
+        row.addView(btn)
+        val texts = Ui.col(this)
+        texts.addView(Ui.text(this, r.optString("who", "Radio"), 15.5f, Ui.TEXT, true))
+        val kb = maxOf(1, (r.optInt("bytes") + 1023) / 1024)
+        texts.addView(Ui.muted(this, fmtDayTime(r.optLong("ts")) + " · " + fmtDur(r.optInt("secs")) + " · " + kb + " KB", 12.5f))
+        row.addView(texts, Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(this, 10), 0, 0, 0, 1f))
+        if (isPlaying) row.addView(Ui.chip(this, "PLAYING", Ui.RED))
+        card.addView(row)
+        return card
+    }
+
+    private fun fmtDur(secs: Int): String =
+        (secs / 60).toString() + ":" + (secs % 60).toString().padStart(2, '0')
+
+    /**
+     * Playback streams through a small cache file: the audio endpoint
+     * needs the session token, which a bare MediaPlayer URL cannot send —
+     * so the file is fetched with OkHttp (Authorization header) into
+     * cacheDir/recplay and played from disk, the same fetch-then-play
+     * shape as Listen's share download.
+     */
+    private fun toggleRecPlay(id: Int) {
+        val mp = recPlayer ?: android.media.MediaPlayer().also { recPlayer = it }
+        if (recPlayingId == id) {
+            try { if (mp.isPlaying) mp.pause() else mp.start() } catch (e: Exception) {}
+            renderRecList()
+            return
+        }
+        recPlayingId = id
+        renderRecList()
+        thread {
+            var file: File? = null
+            try {
+                val dir = File(cacheDir, "recplay")
+                dir.mkdirs()
+                val out = File(dir, "rec_" + id + ".m4a")
+                val req = okhttp3.Request.Builder()
+                    .url(Api.BASE + "/api/rec/" + id + "/audio")
+                    .header("Authorization", "Bearer " + Api.token(this))
+                    .build()
+                recHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("HTTP " + resp.code)
+                    val body = resp.body ?: throw Exception("empty body")
+                    body.byteStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+                }
+                if (out.length() > 0) file = out
+            } catch (e: Exception) { file = null }
+            val f = file
+            runOnUiThread {
+                if (f == null) {
+                    if (recPlayingId == id) recPlayingId = -1
+                    Toast.makeText(this, "Couldn't play that recording.", Toast.LENGTH_SHORT).show()
+                    renderRecList()
+                    return@runOnUiThread
+                }
+                if (recPlayingId != id) return@runOnUiThread // user moved on while it downloaded
+                try {
+                    mp.reset()
+                    mp.setDataSource(f.absolutePath)
+                    mp.setOnCompletionListener { recPlayingId = -1; renderRecList() }
+                    mp.setOnErrorListener { _, _, _ -> recPlayingId = -1; renderRecList(); true }
+                    mp.prepare()
+                    mp.start()
+                } catch (e: Exception) { recPlayingId = -1 }
+                renderRecList()
+            }
+        }
+    }
 
     // ================= Settings tab =================
     private fun buildSettingsTab(frame: FrameLayout) {
